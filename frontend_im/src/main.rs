@@ -19,6 +19,7 @@ mod framebuffer;
 mod input;
 mod js_api;
 mod removable_media;
+mod resources;
 
 fn main() {
     let mut args = pico_args::Arguments::from_env();
@@ -45,7 +46,15 @@ fn main() {
     };
 
     let default_log_filter = if debug_log { "trace" } else { "info" };
+    let log_format = env_logger::fmt::ConfigurableFormat::default();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default_log_filter))
+        .format(move |buffer, record| {
+            // Resource capture uses breakpoints internally; hide their hit logs.
+            if record.args().to_string().starts_with("Breakpoint hit") {
+                return Ok(());
+            }
+            log_format.format(buffer, record)
+        })
         .target(env_logger::Target::Stderr)
         .init();
 
@@ -110,6 +119,13 @@ fn main() {
         emulator.persist_pram(Path::new(&pram_path));
     }
     emulator.set_pram_logging(debug_log);
+    if js_api::resources::enabled() {
+        let mut resources = resources::ResourceObserver::new(model, rom_data);
+        emulator.set_breakpoint_handler(resources.breakpoints(), move |regs, ram, dirty_data| {
+            resources.observe(regs, ram, dirty_data);
+            resources.breakpoints()
+        });
+    }
     emulator.set_shared_dirs(
         bluescsi_dir.map(std::path::PathBuf::from),
         bluescsi_send_dir.map(std::path::PathBuf::from),

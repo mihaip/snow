@@ -15,6 +15,23 @@ mergeInto(LibraryManager.library, {
     },
 
     // Runtime
+    js_resource_events_enabled() {
+        return workerApi.resources !== undefined;
+    },
+    js_resource_loaded(regionsJsonPtr, handle, referenceEntryAddress) {
+        const regions = JSON.parse(UTF8ToString(regionsJsonPtr)).map(
+            ({baseAddress, data, length, kind}) => ({
+                baseAddress,
+                data: HEAPU8.subarray(data, data + length),
+                kind,
+            })
+        );
+        workerApi.resources?.resourceLoaded(
+            regions,
+            handle,
+            referenceEntryAddress
+        );
+    },
     js_sleep(seconds) {
         workerApi.sleep(seconds);
     },
