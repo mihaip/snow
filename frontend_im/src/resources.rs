@@ -1,7 +1,6 @@
 use snow_core::cpu_m68k::cpu::{Breakpoint, BusBreakpoint};
 use snow_core::cpu_m68k::regs::RegisterFile;
 use snow_core::mac::MacModel;
-use std::borrow::Cow;
 
 use crate::js_api::resources::{self, MemoryRegion, MemoryRegionKind};
 
@@ -61,21 +60,12 @@ impl ResourceObserver {
     }
 
     pub fn observe(&mut self, regs: &RegisterFile, ram: &[u8], dirty_data: Vec<(u32, [u8; 4])>) {
-        // A dirty 68040 copyback word can contain resource metadata or a
-        // newly pushed return address. Keep RAM borrowed on other CPUs.
-        let mut memory = Cow::Borrowed(ram);
-        if !dirty_data.is_empty() {
-            let bytes = memory.to_mut();
-            for (address, word) in dirty_data {
-                if let Some(dest) = bytes
-                    .get_mut(address as usize..)
-                    .and_then(|tail| tail.first_chunk_mut::<4>())
-                {
-                    dest.copy_from_slice(&word);
-                }
-            }
-        }
-        self.observe_ram(regs, &memory);
+        let mut overlay = UnsafeRamOverlay {
+            ram,
+            words: dirty_data,
+        };
+        overlay.swap_words();
+        self.observe_ram(regs, overlay.ram);
     }
 
     fn observe_ram(&mut self, regs: &RegisterFile, ram: &[u8]) {
@@ -141,6 +131,41 @@ impl ResourceObserver {
 struct PendingLoad {
     return_pc: u32,
     return_sp: u32,
+}
+
+// Avoid a full RAM copy at each breakpoint. This mutates a shared slice,
+// violating Rust's aliasing contract even though RAM is restored on drop.
+struct UnsafeRamOverlay<'a> {
+    ram: &'a [u8],
+    words: Vec<(u32, [u8; 4])>,
+}
+
+impl UnsafeRamOverlay<'_> {
+    // The optimized observation test fails when this helper is inlined.
+    #[allow(invalid_reference_casting)]
+    #[inline(never)]
+    fn swap_words(&mut self) {
+        for (address, word) in &mut self.words {
+            if let Some(bytes) = self
+                .ram
+                .get(*address as usize..)
+                .and_then(|tail| tail.first_chunk::<4>())
+            {
+                let pointer = bytes.as_ptr().cast_mut().cast::<[u8; 4]>();
+                unsafe {
+                    let previous = pointer.read_unaligned();
+                    pointer.write_unaligned(*word);
+                    *word = previous;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for UnsafeRamOverlay<'_> {
+    fn drop(&mut self) {
+        self.swap_words();
+    }
 }
 
 fn read_long(ram: &[u8], address: usize) -> Option<u32> {
