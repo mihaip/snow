@@ -6,7 +6,9 @@ This document captures knowledge for AI agents working on the Snow emulator's we
 
 Snow is a Rust-based Classic Macintosh emulator. This is a fork of it, with the goal of compiling it to WebAssembly via Emscripten so it can run in the browser as part of the [Infinite Mac](https://infinitemac.org) project.
 
-The web version lives in the `frontend_im` crate (im = Infinite Mac). The emulator core in `snow_core` is shared between native and web builds.
+The `snow_frontend_im` package in `frontend_im/` builds two independent web
+binaries for Infinite Mac. Both use the same `snow_core` library as the native
+frontend.
 
 ## Your Role
 
@@ -43,18 +45,21 @@ cd /snow
 cargo build -r -p snow_frontend_im --target wasm32-unknown-emscripten
 ```
 
-Build outputs appear in `snow/target/wasm32-unknown-emscripten/release/` (or `debug/`):
+Both `cargo build` commands produce two binaries in
+`snow/target/wasm32-unknown-emscripten/release/` (or `debug/`).
 
-- `snow.js` - JavaScript module
-- `snow.wasm` - WebAssembly binary
-- `snow.wasm.map` - Source map
+- `snow.js` and `snow.wasm` run the emulator in a worker. The build also
+  produces `snow.wasm.map` for debugging.
+- `disasm.js` and `disasm.wasm` provide standalone 68K disassembly for resource
+  previews without starting the emulator.
 
-See `.cargo/config.toml` for Emscripten-specific flags.
+Keep all Emscripten linker flags in `frontend_im/build.rs`. Use
+`cargo:rustc-link-arg-bins` for shared flags and `cargo:rustc-link-arg-bin`
+for settings specific to `snow` or `disasm`.
 The workspace release profile in `Cargo.toml` enables aborting panics and uses
 Cargo's default optimization settings, without cross-crate LTO.
-Debug-only Emscripten assertions and stack checks are selected by
-`frontend_im/build.rs`; Cargo target cfg expressions cannot match
-`debug_assertions` to choose flags by profile.
+The build script enables assertions and stack checks for debug emulator
+builds and optimizes the release disassembler for size.
 
 ### Import into Infinite Mac
 
@@ -63,6 +68,10 @@ From the parent `infinite-mac` root directory:
 ```bash
 scripts/import-emulator.sh snow
 ```
+
+This imports both release builds into Infinite Mac. The emulator goes into
+`src/emulator/worker/emscripten/`, its source map goes into `public/`, and
+the disassembler goes into `src/disasm/generated/`.
 
 ## Cross-Platform Development Patterns
 
@@ -145,7 +154,7 @@ If you cannot run a build, say so explicitly and explain why.
 
 ### 7. Frontend Logging Style
 
-The `snow_frontend_im` binary initializes `env_logger` with a trace filter in
+The `snow` binary initializes `env_logger` with a trace filter in
 `snow/frontend_im/src/main.rs`, so prefer `log::info!` (or `log::warn!`/`log::error!`)
 for visibility during debugging. Avoid `log::debug!` unless you also update the
 logger configuration.
@@ -168,14 +177,13 @@ snow/
 │   │   └── ...
 │   └── Cargo.toml
 ├── frontend_im/              # Infinite Mac frontend (web)
-│   ├── build.rs              # Debug-only Emscripten linker flags
-│   ├── src/main.rs           # CLI entry point and wiring for the web build
+│   ├── build.rs              # Shared and per-binary Emscripten linker flags
+│   ├── src/main.rs           # Emulator entry point and worker integration
+│   ├── src/disasm.rs         # Standalone 68K disassembler entry point
 │   ├── src/disk.rs           # JS-backed disk image backend for SCSI targets
 │   ├── src/framebuffer.rs    # Framebuffer bridge for video output
 │   ├── src/js_api/           # Safe Rust wrappers around JS/worker APIs
 │   │   ├── exports.js        # Emscripten JS glue exports
 │   └── Cargo.toml
-├── .cargo/
-│   └── config.toml           # Emscripten linker flags
 └── AGENTS.md                 # This file
 ```

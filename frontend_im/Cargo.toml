@@ -7,6 +7,10 @@ edition = "2021"
 name = "snow"
 path = "src/main.rs"
 
+[[bin]]
+name = "disasm"
+path = "src/disasm.rs"
+
 [dependencies]
 snow_core = { path = "../core", features = ["printer"] }
 snow_floppy = { path = "../floppy" }
