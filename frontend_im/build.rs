@@ -39,7 +39,7 @@ fn main() {
         "-sENVIRONMENT=web,worker",
         "-sFILESYSTEM=0",
         "-sALLOW_MEMORY_GROWTH",
-        "-sEXPORTED_FUNCTIONS=_malloc,_free,_disassemble,_free_disassembly",
+        "-sEXPORTED_FUNCTIONS=_malloc,_free,_disassemble,_free_disassembly,_index_disassembly",
         "-sEXPORTED_RUNTIME_METHODS=HEAPU8,UTF8ToString",
     ] {
         println!("cargo:rustc-link-arg-bin=disasm={flag}");
