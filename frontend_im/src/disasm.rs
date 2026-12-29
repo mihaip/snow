@@ -2,7 +2,6 @@ use serde::Serialize;
 use snow_core::cpu_m68k::disassembler::{Disassembler, DisassemblyEntry};
 use snow_core::mac::traps::TRAPS;
 use std::ffi::{c_char, CString};
-use std::mem::MaybeUninit;
 
 fn main() {}
 
@@ -33,23 +32,39 @@ pub unsafe extern "C" fn free_disassembly(json: *mut c_char) {
     drop(unsafe { CString::from_raw(json) });
 }
 
-/// Return the row count and write each page's starting byte offset relative to data.
-/// Only the first `row_count.div_ceil(rows_per_page)` offsets are initialized.
+/// Index page boundaries and direct branch references in one pass.
+///
+/// Returns a pointer to a packed `u32` array with the following layout.
+///
+/// 1. Row count, including data directives.
+/// 2. Starting byte position of each page (`row_count.div_ceil(rows_per_page)` entries).
+/// 3. Number of distinct branch targets.
+/// 4. One zero-based row index per distinct branch target, in ascending order.
+/// 5. Number of indexed branch instructions.
+/// 6. Byte position of each indexed branch's destination. Branches to the
+///    same destination repeat its position.
+/// 7. Byte position of each branch instruction itself, in the same order.
+///
+/// Byte positions are zero-based from the start of `data`. The branch at
+/// `sources[i]` jumps to `targets[i]`. Pairs are sorted by target and then by
+/// source. Only targets at row boundaries within the input are included.
 ///
 /// # Safety
 /// `data` must be readable for `len` bytes and `rows_per_page` must be nonzero.
-/// `offsets` must be aligned, disjoint from `data`, and writable for one u32
-/// per possible page, allowing one row per word and one for a trailing byte.
+/// Release the unchanged array exactly once with [`free_disassembly_index`].
 #[no_mangle]
 pub unsafe extern "C" fn index_disassembly(
     data: *const u8,
     len: usize,
     rows_per_page: usize,
-    offsets: *mut MaybeUninit<u32>,
-) -> usize {
+) -> *mut u32 {
     let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-    let max_pages = len.div_ceil(WORD_BYTES).div_ceil(rows_per_page);
-    let offsets = unsafe { std::slice::from_raw_parts_mut(offsets, max_pages) };
+    let mut starts = vec![0u8; len.div_ceil(WORD_BYTES * 8)];
+    let mut references = Vec::new();
+
+    // The first word is private to free_disassembly_index. The caller's
+    // view starts at the row count, which we fill in after the scan.
+    let mut index = vec![0u32; 2];
 
     // Snow formats text even when we only need the instruction length.
     // For opcodes with a fixed length, lengths[opcode] stores the instruction
@@ -60,20 +75,91 @@ pub unsafe extern "C" fn index_disassembly(
     let mut lengths = vec![0u8; 1 << u16::BITS];
     let mut pos = 0;
     let mut count = 0;
-    for start in offsets {
-        start.write(pos as u32);
+    while pos < len {
+        index.push(pos as u32);
         for _ in 0..rows_per_page {
-            pos += row_length(&bytes[pos..], &mut lengths);
+            let length = row_length(&bytes[pos..], &mut lengths);
+            let word = pos / WORD_BYTES;
+            starts[word / 8] |= 1 << (word % 8);
+            if let Some(target) = branch_target(&bytes[pos..pos + length], pos as u32) {
+                if (target as usize) < len && target.is_multiple_of(WORD_BYTES as u32) {
+                    references.push((target, pos as u32));
+                }
+            }
+
+            pos += length;
             count += 1;
             if pos == len {
-                return count;
+                break;
             }
         }
     }
-    count
+
+    index[1] = count;
+
+    // Forward branches can land in the middle of a later instruction.
+    // Once all boundaries are known, group valid references by destination,
+    // then by source so the menu lists callers in resource order.
+    references.retain(|&(target, _)| {
+        let word = target as usize / WORD_BYTES;
+        starts[word / 8] & (1 << (word % 8)) != 0
+    });
+    references.sort_unstable();
+
+    let target_count_index = index.len();
+    index.push(0);
+    append_target_rows(&mut index, &starts, &references);
+    index[target_count_index] = (index.len() - target_count_index - 1) as u32;
+
+    // Two parallel arrays let the preview binary search the targets and
+    // read the corresponding sources as a contiguous slice.
+    index.reserve(1 + 2 * references.len());
+    index.push(references.len() as u32);
+    index.extend(references.iter().map(|&(target, _)| target));
+    index.extend(references.iter().map(|&(_, source)| source));
+
+    index[0] = index.len() as u32;
+    Box::into_raw(index.into_boxed_slice())
+        .cast::<u32>()
+        .wrapping_add(1)
+}
+
+/// # Safety
+/// `index` must be an unchanged, unreleased pointer returned by `index_disassembly`.
+#[no_mangle]
+pub unsafe extern "C" fn free_disassembly_index(index: *mut u32) {
+    // Recover the original boxed slice, including its private length word.
+    let allocation = unsafe { index.sub(1) };
+    let len = unsafe { *allocation } as usize;
+    let slice = std::ptr::slice_from_raw_parts_mut(allocation, len);
+    drop(unsafe { Box::from_raw(slice) });
 }
 
 const WORD_BYTES: usize = 2;
+
+/// Map sorted targets to row indices without decoding the instructions again.
+/// Each set bit represents one row start, so the number of preceding set bits
+/// is the zero-based row index.
+fn append_target_rows(index: &mut Vec<u32>, starts: &[u8], references: &[(u32, u32)]) {
+    let mut previous = None;
+    let mut byte = 0;
+    let mut row = 0;
+    for &(target, _) in references {
+        if previous == Some(target) {
+            continue;
+        }
+        previous = Some(target);
+
+        let word = target as usize / WORD_BYTES;
+        while byte < word / 8 {
+            row += starts[byte].count_ones();
+            byte += 1;
+        }
+        // Only count bits strictly below the target in its own byte.
+        let preceding = (1u8 << (word % 8)) - 1;
+        index.push(row + (starts[byte] & preceding).count_ones());
+    }
+}
 
 /// Match the row boundaries of `instruction` and `data_row` exactly. A single
 /// wrong length can shift the start of every subsequent page.
@@ -168,7 +254,7 @@ fn instruction(bytes: &[u8], offset: u32) -> Option<Row> {
         opcode: Some(opcode),
         mnemonic: mnemonic.to_owned(),
         operands: operands.to_owned(),
-        target: branch_target(opcode, operands),
+        target: branch_target(&entry.raw, offset),
         trap: if entry.is_linea() {
             lookup_trap(opcode)
         } else {
@@ -177,15 +263,34 @@ fn instruction(bytes: &[u8], offset: u32) -> Option<Row> {
     })
 }
 
-// Snow already computes the destination for Bcc/BRA/BSR, DBcc and
-// JMP/JSR (d16,PC). Other addressing modes may require live register values.
-fn branch_target(opcode: u16, operands: &str) -> Option<u32> {
-    let address = match opcode {
-        0x6000..=0x6fff | 0x4efa | 0x4eba => operands,
-        _ if opcode & 0xf0f8 == 0x50c8 => operands.split_once(',')?.1,
+/// Read the displacement directly so the index can find targets even when
+/// a cached length lets us skip disassembly.
+///
+/// For Bcc/BRA/BSR, DBcc and JMP/JSR (d16,PC), the PC points just past the
+/// opcode word. See M68000 Family Programmer's Reference Manual, §4.
+fn branch_target(raw: &[u8], offset: u32) -> Option<u32> {
+    let [hi, lo, ..] = *raw else {
+        return None;
+    };
+    let opcode = u16::from_be_bytes([hi, lo]);
+    let branch = (0x6000..=0x6fff).contains(&opcode);
+    let dbcc = opcode & 0xf0f8 == 0x50c8;
+    if !branch && !dbcc && !matches!(opcode, 0x4efa | 0x4eba) {
+        return None;
+    }
+
+    let displacement = match *raw {
+        [_, byte] if branch && !matches!(byte, 0 | 0xff) => i32::from(byte as i8),
+        [_, _, a, b] => i32::from(i16::from_be_bytes([a, b])),
+        [_, _, a, b, c, d] => i32::from_be_bytes([a, b, c, d]),
+        // A missing extension word leaves just the opcode as a DC.W row.
         _ => return None,
     };
-    u32::from_str_radix(address.trim_start_matches('$'), 16).ok()
+    Some(
+        offset
+            .wrapping_add(WORD_BYTES as u32)
+            .wrapping_add_signed(displacement),
+    )
 }
 
 /// Code resources can contain inline data. If decoding fails, show one word
