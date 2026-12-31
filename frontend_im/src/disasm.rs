@@ -8,16 +8,26 @@ fn main() {}
 /// Decode a linear range. Offsets and PC-relative targets share the caller's origin.
 ///
 /// # Safety
-/// The caller must keep `data` readable for `len` bytes during the call, then
-/// release the returned JSON string with `free_disassembly`.
+/// `data` must be readable for `len` bytes and `entry_points` for
+/// `entry_point_count` aligned u32 values (sorted byte positions relative to `data`).
+/// Release the returned JSON string with `free_disassembly`.
 #[no_mangle]
-pub unsafe extern "C" fn disassemble(data: *const u8, len: usize, mut offset: u32) -> *mut c_char {
-    let mut bytes = unsafe { std::slice::from_raw_parts(data, len) };
+pub unsafe extern "C" fn disassemble(
+    data: *const u8,
+    len: usize,
+    offset: u32,
+    entry_points: *const u32,
+    entry_point_count: usize,
+) -> *mut c_char {
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    let mut entry_points = unsafe { std::slice::from_raw_parts(entry_points, entry_point_count) };
     let mut rows = Vec::new();
-    while !bytes.is_empty() {
-        let row = instruction(bytes, offset).unwrap_or_else(|| data_row(bytes, offset));
-        bytes = &bytes[row.length..];
-        offset = offset.wrapping_add(row.length as u32);
+    let mut pos = 0;
+    while pos < len {
+        let input = instruction_input(bytes, pos, &mut entry_points);
+        let address = offset.wrapping_add(pos as u32);
+        let row = instruction(input, address).unwrap_or_else(|| data_row(input, address));
+        pos += row.length;
         rows.push(row);
     }
     CString::new(serde_json::to_vec(&rows).unwrap())
@@ -51,14 +61,19 @@ pub unsafe extern "C" fn free_disassembly(json: *mut c_char) {
 ///
 /// # Safety
 /// `data` must be readable for `len` bytes and `rows_per_page` must be nonzero.
+/// `entry_points` must be readable for `entry_point_count` aligned u32 values
+/// (sorted byte positions relative to `data`).
 /// Release the unchanged array exactly once with [`free_disassembly_index`].
 #[no_mangle]
 pub unsafe extern "C" fn index_disassembly(
     data: *const u8,
     len: usize,
     rows_per_page: usize,
+    entry_points: *const u32,
+    entry_point_count: usize,
 ) -> *mut u32 {
     let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    let mut entry_points = unsafe { std::slice::from_raw_parts(entry_points, entry_point_count) };
     let mut starts = vec![0u8; len.div_ceil(WORD_BYTES * 8)];
     let mut references = Vec::new();
 
@@ -78,7 +93,8 @@ pub unsafe extern "C" fn index_disassembly(
     while pos < len {
         index.push(pos as u32);
         for _ in 0..rows_per_page {
-            let length = row_length(&bytes[pos..], &mut lengths);
+            let input = instruction_input(bytes, pos, &mut entry_points);
+            let length = row_length(input, &mut lengths);
             let word = pos / WORD_BYTES;
             starts[word / 8] |= 1 << (word % 8);
             if let Some(target) = branch_target(&bytes[pos..pos + length], pos as u32) {
@@ -136,6 +152,27 @@ pub unsafe extern "C" fn free_disassembly_index(index: *mut u32) {
 }
 
 const WORD_BYTES: usize = 2;
+
+/// Return the bytes from `pos` up to, but excluding, the next entry point.
+/// The indexer and decoder must agree on where rows start, including the
+/// first instruction of each known routine.
+///
+/// In one version of Apple's `.Display_Video_Apple_TFB` (DRVR 120), Snow
+/// reads `0002 2448` at $2C as a single ORI.B. Stopping at Open ($2E)
+/// gives us `DC.W $0002` followed by Open's first instruction, `MOVEA.L A0,A2`.
+fn instruction_input<'a>(bytes: &'a [u8], pos: usize, entry_points: &mut &[u32]) -> &'a [u8] {
+    while let Some((&entry_point, rest)) = entry_points.split_first() {
+        if entry_point as usize > pos {
+            // The first page reuses the whole segment's list of entry
+            // points, so the next one may lie beyond the end of the page.
+            return &bytes[pos..bytes.len().min(entry_point as usize)];
+        }
+        // Both scans move forward. Advance the caller's slice past entry
+        // points we've reached, including one exactly at pos.
+        *entry_points = rest;
+    }
+    &bytes[pos..]
+}
 
 /// Map sorted targets to row indices without decoding the instructions again.
 /// Each set bit represents one row start, so the number of preceding set bits
